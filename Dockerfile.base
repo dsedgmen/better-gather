@@ -23,8 +23,11 @@
 ARG UBI=registry.access.redhat.com/ubi9/ubi-minimal:latest
 FROM ${UBI}
 
-# stable tracks the current oc release; pin to e.g. 4.18.21 to match a cluster.
-ARG OC_VERSION=stable-5.3
+# The other release branches pin oc to their own minor. 5.3 has no client on
+# mirror.openshift.com yet -- stable-5.3, latest-5.3 and candidate-5.3 are
+# all 404 -- so this tracks stable until one is published, at which point this
+# becomes ARG OC_VERSION=stable-5.3 like the rest.
+ARG OC_VERSION=stable
 # Set automatically per platform by buildx and by podman. Deliberately
 # undefaulted: a default wins over the value the builder supplies, which
 # silently unpacks an x86_64 oc into an arm64 image. uname -m is the fallback
