@@ -32,8 +32,9 @@ if [[ -z "${GH_REPO:-}" ]]; then
 		export GH_REPO="${GITHUB_REPOSITORY}"
 	else
 		_origin_url="$(git remote get-url origin)"
-		export GH_REPO="$(printf '%s' "${_origin_url}" |
+		GH_REPO="$(printf '%s' "${_origin_url}" |
 			sed -E 's#^(git@github\.com:|https://github\.com/)##; s#\.git$##')"
+		export GH_REPO
 		unset _origin_url
 	fi
 fi
