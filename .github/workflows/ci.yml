@@ -4,14 +4,20 @@
 # so this is what stands in for it.
 #
 # The lint and test job runs inside a Fedora container on purpose:
-# hack/tools-from-packages.sh gets bats, shellcheck and shfmt from the
-# distribution rather than downloading release binaries from GitHub, and that
-# needs dnf. It is the same path used locally, so CI and a laptop agree.
+# hack/tools-from-packages.sh gets bats and shellcheck from the distribution
+# rather than downloading release binaries from GitHub, and that needs dnf.
+# It is the same path used locally, so CI and a laptop agree. shfmt is not
+# packaged on current Fedora and is not required for bats-check.
 #
-# The image is built against a *public* base so CI needs no registry
-# credentials. For real use you want the image your cluster actually runs --
-# see Dockerfile.overlay -- but for proving the overlay builds and the
-# scripts work inside it, the public base is equivalent.
+# The image is built on a base this repo produces from UBI9 minimal, which
+# Red Hat rebuilds continuously and which needs no pull credentials. It used
+# to layer onto quay.io/openshift/origin-must-gather:latest, last rebuilt in
+# February; since this image adds nothing but shell scripts, all of that
+# staleness showed up in a scan as though it were ours.
+#
+# For collecting from a cluster you have access to, prefer layering onto that
+# cluster's own must-gather image instead -- see Dockerfile.overlay. It
+# carries exactly the CVEs you have already accepted.
 
 name: ci
 
@@ -23,17 +29,17 @@ on:
   workflow_dispatch:
 
 env:
-  # Built here from UBI9 rather than pulled: no public must-gather image
-  # has been rebuilt recently enough to ship on.
-  #
-  # Via a scratch registry on the runner, not a bare local tag: buildx's
-  # docker-container driver has its own image store and cannot see what
-  # `--load` put in the docker daemon, so the overlay's FROM would be
-  # resolved against Docker Hub and fail.
-  BASE_IMAGE: localhost:5000/better-gather-base:4.22
-  MAX_BASE_AGE_DAYS: "60"
   PLATFORMS: linux/amd64
   IMAGE_NAME: better-gather
+  # Built here from UBI9 rather than pulled: no public must-gather image has
+  # been rebuilt recently enough to ship on.
+  # Via a scratch registry on the runner, not a bare local tag: buildx's
+  # docker-container driver has its own image store and cannot see what
+  # `--load` put in the docker daemon, so `FROM better-gather-base:ci` in the
+  # overlay would be resolved against Docker Hub and fail. A registry is also
+  # what makes a multi-platform base usable by the overlay build.
+  BASE_IMAGE: localhost:5000/better-gather-base:4.22
+  MAX_BASE_AGE_DAYS: "60"
 
 jobs:
   lint-and-test:
@@ -55,7 +61,9 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Bootstrap tooling from the distribution
-        run: ./hack/tools-from-packages.sh
+        # Explicit list: the script's default matches this, and naming the
+        # tools keeps CI honest about what bats-check actually needs.
+        run: ./hack/tools-from-packages.sh bats shellcheck
 
       - name: Lint and run the shell tests
         # bats-check rather than upstream's `test`: build-machinery-go
@@ -67,8 +75,15 @@ jobs:
 
   scan-code:
     # Vulnerable dependencies, committed secrets and Dockerfile
-    # misconfiguration. Reporting only: this job never fails the build.
-    # Accepted findings live in .trivyignore, each with a reason.
+    # misconfiguration, across the whole tree including the vendored Go.
+    #
+    # Reporting only, like the image scan: this job never fails the build.
+    # Accepted findings live in .trivyignore, each with a reason -- today
+    # that is DS-0002 alone, since a must-gather image cannot run as a
+    # non-root user.
+    #
+    # `make scan-code` runs the same scan locally, with trivy from the
+    # distribution rather than from this action.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -109,6 +124,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+
     services:
       # Somewhere for the base image to live between the two builds below.
       # Thrown away with the runner; nothing is published from here.
@@ -129,8 +145,10 @@ jobs:
 
       - name: Build a 4.22 base from UBI9
         # No credentials needed, and rebuilt continuously upstream, unlike
-        # every public must-gather image. oc is pinned to this branch's
-        # minor so the image ships a matching client.
+        # every public must-gather image.
+        #
+        # Every platform, not just this runner's: the overlay's push step
+        # needs a base manifest covering all of them.
         run: |
           docker buildx build \
             --platform "$PLATFORMS" \
@@ -183,24 +201,42 @@ jobs:
             [ "$(duration_to_node_logs_since 2h30m0s)" = "150m" ]
             [ "$(duration_to_node_logs_since 500ms)" = "1s" ]
 
-            # a window produces a find predicate
+            # The find predicate is checked by what it selects rather than by
+            # how it is spelled, so that rewording it does not fail the build
+            # and changing its behaviour does.
+            cd "$(mktemp -d)"
+            touch -d "2 hours ago" live.log rotated-2024-01-01.log rotated.log.gz
+            touch recent.log
+
             MUST_GATHER_SINCE=30m0s get_since_cutoff
             [ -n "${since_cutoff_epoch}" ]
-            since_find_predicate | grep -q "^-newermt @"
+            got="$(eval "find . -type f $(since_find_predicate) -print" | sort | tr "\n" " ")"
+            # live.log predates the cutoff but is the file still being written
+            # to, so it holds the records covering the window. The rotated and
+            # compressed ones are genuinely out of it.
+            [ "$got" = "./live.log ./recent.log " ] || {
+              echo "unexpected selection: [$got]" >&2; exit 1; }
 
-            # and no window is a no-op
+            # and no window selects everything
             unset MUST_GATHER_SINCE
             get_since_cutoff
             [ -z "$(since_find_predicate)" ]
+            [ "$(eval "find . -type f $(since_find_predicate) -print" | wc -l)" -eq 4 ]
 
             echo "in-image --since library OK"
           '
 
       - name: Scan the image for vulnerabilities
-        # Reporting only: `exit-code: 0`. This image adds no packages of its
-        # own, so an unfixed CVE in the base is not something it can action,
+        # Reporting only: `exit-code: 0`. An unfixed CVE in the base is not
+        # something this repo can action -- it adds no packages of its own --
         # and a gate nobody can satisfy only teaches people to ignore it. The
-        # staleness gate above is the one that does fail.
+        # staleness gate above is what actually keeps the base current, which
+        # is the part we control.
+        #
+        # Worth knowing what this does and does not see: the community base
+        # this image used to be built on is CentOS Stream, which trivy has no
+        # advisory feed for, so its OS packages were never assessed at all.
+        # The UBI9 base reports as redhat 9.x and does get scanned.
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ env.IMAGE_NAME }}:ci
