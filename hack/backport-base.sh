@@ -9,7 +9,8 @@
 #
 # A release branch pins oc to its own minor rather than tracking stable, so
 # the 4.18 image ships an oc 4.18 client. That is the whole point of having
-# the branch.
+# the branch. If stable-X.Y is not on mirror.openshift.com yet (unreleased
+# minors), the pin is left as stable with a comment -- same as release-4.23.
 #
 #   hack/backport-base.sh release-4.18 release-4.19 ...
 #   hack/backport-base.sh --all
@@ -72,9 +73,26 @@ for f in Dockerfile.base Dockerfile.overlay hack/check-base.sh \
 	git show "${SOURCE_REF}:$f" >"${staging}/$f"
 done
 
+oc_client_available() {
+	# stable-4.18 and friends are real paths on mirror.openshift.com; a bare
+	# "4.18" is a 404. Unreleased minors (5.1+, 4.23 for a while) 404 too.
+	local pin="$1"
+	local url="https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/${pin}/openshift-client-linux.tar.gz"
+	local code
+	code="$(curl -sS -o /dev/null -w '%{http_code}' --head --retry 2 "${url}" || true)"
+	[[ "${code}" == "200" ]]
+}
+
 for branch in "${branches[@]}"; do
 	version="${branch#release-}"
-	echo "=== ${branch} (oc pinned to stable-${version})"
+	oc_pin="stable-${version}"
+	if oc_client_available "${oc_pin}"; then
+		echo "=== ${branch} (oc pinned to ${oc_pin})"
+		use_stable_fallback=0
+	else
+		echo "=== ${branch} (${oc_pin} not on mirror yet; tracking stable)"
+		use_stable_fallback=1
+	fi
 
 	git checkout -q "${branch}"
 	if [[ "${ONTO_HEAD}" -eq 0 ]]; then
@@ -87,11 +105,27 @@ for branch in "${branches[@]}"; do
 	cp "${staging}/tests/check_base.bats" tests/check_base.bats
 	cp "${staging}/Dockerfile.overlay" Dockerfile.overlay
 
-	# stable-4.18 and friends are real paths on mirror.openshift.com; a bare
-	# "4.18" is a 404.
-	sed "s/^ARG OC_VERSION=stable$/ARG OC_VERSION=stable-${version}/" \
-		"${staging}/Dockerfile.base" >Dockerfile.base
-	grep -q "^ARG OC_VERSION=stable-${version}$" Dockerfile.base
+	if [[ "${use_stable_fallback}" -eq 0 ]]; then
+		sed "s/^ARG OC_VERSION=stable$/ARG OC_VERSION=${oc_pin}/" \
+			"${staging}/Dockerfile.base" >Dockerfile.base
+		grep -q "^ARG OC_VERSION=${oc_pin}$" Dockerfile.base
+		oc_commit_line="oc is pinned to ${oc_pin} rather than tracking stable, so
+		the ${version} image ships a ${version} client to match the
+		collection scripts on this branch."
+	else
+		# Same situation release-4.23 hit: pin path 404s until the minor
+		# publishes clients. Keep tracking stable and say why.
+		sed "/^# stable tracks the current oc release/c\\
+# The other release branches pin oc to their own minor. ${version} has no client on\\
+# mirror.openshift.com yet -- ${oc_pin}, latest-${version} and candidate-${version} are\\
+# all 404 -- so this tracks stable until one is published, at which point this\\
+# becomes ARG OC_VERSION=${oc_pin} like the rest." \
+			"${staging}/Dockerfile.base" >Dockerfile.base
+		grep -q "^ARG OC_VERSION=stable$" Dockerfile.base
+		oc_commit_line="${oc_pin} is not on mirror.openshift.com yet, so oc
+		tracks stable until a ${version} client is published -- same as
+		release-4.23 did before its pin existed."
+	fi
 
 	python3 "${staging}/hack/backport_base_edits.py" "${version}"
 
@@ -111,9 +145,7 @@ for branch in "${branches[@]}"; do
 		from registry.access.redhat.com/ubi9/ubi-minimal, which Red Hat
 		rebuilds continuously and which needs no pull credentials.
 
-		oc is pinned to stable-${version} rather than tracking stable, so
-		the ${version} image ships a ${version} client to match the
-		collection scripts on this branch.
+		${oc_commit_line}
 
 		Dockerfile.overlay's BASE loses its default, so a build that does
 		not say what it is layering onto fails instead of quietly picking
